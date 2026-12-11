@@ -14,6 +14,7 @@ from image_plane_correction.live_map import (
     BeamPointingRecord,
     TipTiltMap,
     display_az_el,
+    display_radec,
     list_active_beam_numbers,
     list_beam_numbers_from_pointing_keys,
     parse_beam_pointing_payload,
@@ -29,6 +30,8 @@ PathLike = Union[str, Path]
 # Units live in the label so unicode degree/prime suffixes are not required.
 _HOVER_TOOLTIPS = [
     ("beam", "@label"),
+    ("RA (deg)", "@ra_deg{0.00}"),
+    ("Dec (deg)", "@dec_deg{0.00}"),
     ("az (deg)", "@az_deg{0.0}"),
     ("el (deg)", "@el_deg{0.0}"),
     ("|shift| (arcmin)", "@shift_arcmin{0.00}"),
@@ -62,6 +65,8 @@ def _strip_text_from_hover(plot, _element) -> None:
         r
         for r in fig.renderers
         if getattr(getattr(r, "data_source", None), "data", None) is not None
+        and "ra_deg" in r.data_source.data
+        and "dec_deg" in r.data_source.data
         and "az_deg" in r.data_source.data
         and "el_deg" in r.data_source.data
         and "shift_arcmin" in r.data_source.data
@@ -74,8 +79,15 @@ def _strip_text_from_hover(plot, _element) -> None:
 
 # Tip-tilt correction status shown in the beam table / overlays.
 STATUS_APPLIED = "applied"
+STATUS_HELD = "held"
 STATUS_NOT_APPLIED = "not applied"
 STATUS_STALE = "stale"
+
+# Beamformer-published ``value.tiptilt`` status -> table status.
+_PUBLISHED_STATUS = {
+    "applied": STATUS_APPLIED,
+    "held": STATUS_HELD,
+}
 
 
 def _warp_correction_age_sec(
@@ -98,13 +110,18 @@ def _correction_status(
     uses_commanded: bool,
     warp_age_sec: Optional[float],
     max_age_sec: float,
+    published_status: Optional[str] = None,
 ) -> str:
     """
     Classify tip-tilt correction state for a beam.
 
     ``stale`` — warp map older than ``max_age_sec`` (when the limit is finite).
-    ``applied`` — fresh warp and beamformer has commanded tip-tilt for the subband.
-    ``not applied`` — no commanded tip-tilt (or no warp map yet).
+    When the beamformer published a tip-tilt status for the subband
+    (``published_status``), it decides the rest: ``applied``, ``held`` (last
+    good correction kept after the map became unusable), otherwise
+    ``not applied``. Older publishers without a status fall back to:
+    ``applied`` — fresh warp and beamformer has commanded tip-tilt for the
+    subband; ``not applied`` — no commanded tip-tilt (or no warp map yet).
     """
     age_limit = float(max_age_sec)
     if tip is not None and np.isfinite(age_limit):
@@ -112,6 +129,8 @@ def _correction_status(
             raise ValueError("max_age_sec must be positive or non-finite (all)")
         if warp_age_sec is not None and warp_age_sec > age_limit:
             return STATUS_STALE
+    if published_status is not None:
+        return _PUBLISHED_STATUS.get(published_status, STATUS_NOT_APPLIED)
     if uses_commanded and tip is not None:
         return STATUS_APPLIED
     return STATUS_NOT_APPLIED
@@ -122,7 +141,7 @@ class BeamMapRow:
     """One beam's display state for the map table / overlays."""
 
     beam: int
-    status: str  # applied | not applied | stale
+    status: str  # applied | held | not applied | stale
     display_az_deg: Optional[float]
     display_el_deg: Optional[float]
     nominal_az_deg: Optional[float]
@@ -135,6 +154,10 @@ class BeamMapRow:
     shift_arcsec: Optional[float]
     age_sec: Optional[float]  # warp correction age (not pointing age)
     outside_map: bool = False
+    display_ra_deg: Optional[float] = None
+    display_dec_deg: Optional[float] = None
+    nominal_ra_deg: Optional[float] = None
+    nominal_dec_deg: Optional[float] = None
 
     def fingerprint(self) -> tuple:
         return (
@@ -152,6 +175,10 @@ class BeamMapRow:
             self.shift_arcsec,
             None if self.age_sec is None else round(float(self.age_sec), 1),
             self.outside_map,
+            self.display_ra_deg,
+            self.display_dec_deg,
+            self.nominal_ra_deg,
+            self.nominal_dec_deg,
         )
 
 
@@ -205,7 +232,19 @@ def beam_row_from_record(
     max_age_sec: float,
     now: Optional[float] = None,
 ) -> BeamMapRow:
-    """Build a :class:`BeamMapRow` from a parsed pointing record."""
+    """
+    Build a :class:`BeamMapRow` from a parsed pointing record.
+
+    RA/Dec come from the record when the publisher included them; otherwise
+    the az/el are converted at the pointing's own epoch
+    (:attr:`BeamPointingRecord.pointing_epoch_unix`), never at the warp map's
+    epoch. The shift is sampled the way ``mnc.tiptilt`` does: the target's
+    (nominal) RA/Dec is moved to the map epoch and the map is read at that
+    az/el.
+    """
+    # Late import avoids a circular dependency with dewarp_map_app.
+    from image_plane_correction.viz.dewarp_map_app import azel_to_radec, radec_to_azel
+
     if now is None:
         now = time.time()
     disp_az, disp_el = display_az_el(record, frequency_mhz)
@@ -214,10 +253,29 @@ def beam_row_from_record(
     cmd_az = float(commanded[0]) if commanded is not None else None
     cmd_el = float(commanded[1]) if commanded is not None else None
 
+    epoch = record.pointing_epoch_unix
+
+    def _radec_at_epoch(az: float, el: float) -> tuple:
+        ra, dec = azel_to_radec(az, el, obstime_unix=epoch)
+        return float(np.asarray(ra).reshape(-1)[0]), float(np.asarray(dec).reshape(-1)[0])
+
+    disp_radec = display_radec(record, frequency_mhz)
+    if disp_radec is None:
+        disp_radec = _radec_at_epoch(disp_az, disp_el)
+    nom_radec = record.nominal_radec
+    if nom_radec is None:
+        nom_radec = _radec_at_epoch(record.nominal_az_deg, record.nominal_el_deg)
+
     dra = ddec = shift = None
     outside = False
     if tip is not None:
-        dra_v, ddec_v, outside = tip.sample(disp_az, disp_el)
+        map_az, map_el = radec_to_azel(
+            nom_radec[0], nom_radec[1], obstime_unix=float(tip.obstime_unix)
+        )
+        dra_v, ddec_v, outside = tip.sample(
+            float(np.asarray(map_az).reshape(-1)[0]),
+            float(np.asarray(map_el).reshape(-1)[0]),
+        )
         if np.isfinite(dra_v) and np.isfinite(ddec_v):
             dra, ddec = float(dra_v), float(ddec_v)
             shift = float(np.hypot(dra, ddec))
@@ -230,6 +288,7 @@ def beam_row_from_record(
         uses_commanded=uses_commanded,
         warp_age_sec=warp_age,
         max_age_sec=max_age_sec,
+        published_status=record.tiptilt_status_for(frequency_mhz),
     )
     return BeamMapRow(
         beam=record.beam,
@@ -246,6 +305,10 @@ def beam_row_from_record(
         shift_arcsec=shift,
         age_sec=warp_age,
         outside_map=outside,
+        display_ra_deg=float(disp_radec[0]),
+        display_dec_deg=float(disp_radec[1]),
+        nominal_ra_deg=float(nom_radec[0]),
+        nominal_dec_deg=float(nom_radec[1]),
     )
 
 
@@ -409,62 +472,74 @@ def _shift_angle_arcmin(
 def build_beam_overlay(
     rows: Sequence[BeamMapRow],
     *,
-    obstime_unix: float,
+    obstime_unix: Optional[float] = None,
     central_ra_deg: float = 0.0,
     show_nominal_when_commanded: bool = True,
     # Deprecated ZEA kwarg kept for older call sites.
     central_az_deg: Optional[float] = None,
 ):
     """
-    HoloViews Points (+ labels) for beams with a display az/el.
+    HoloViews Points (+ labels) for beams with a display RA/Dec.
 
-    Applied corrections are teal; not-applied marks are muted teal; stale
-    warp corrections are gray. When commanded differs from nominal, a smaller
-    orange nominal mark is optional. Hover fields match tip-tilt arrows:
-    az, el, |shift|′, angle.
+    Marks are placed at each row's own RA/Dec (published by the beamformer,
+    or converted at the pointing epoch by :func:`beam_row_from_record`).
+    ``obstime_unix`` (the warp map epoch) is accepted for older call sites but
+    no longer used: converting beam az/el at the map epoch misplaces beams by
+    the sky rotation between the two times.
+
+    Applied corrections are teal; held corrections are amber; not-applied
+    marks are muted teal; stale warp corrections are gray. When commanded
+    differs from nominal, a smaller orange nominal mark is optional. Hover
+    fields match tip-tilt arrows: RA, Dec, az, el, |shift|′, angle.
     """
     import holoviews as hv
 
     hv.extension("bokeh", logo=False)
 
     # Late import avoids a circular dependency with dewarp_map_app.
-    from image_plane_correction.viz.dewarp_map_app import (
-        azel_to_radec,
-        radec_to_mollweide,
-    )
+    from image_plane_correction.viz.dewarp_map_app import radec_to_mollweide
 
-    _ = central_az_deg
+    _ = central_az_deg, obstime_unix
 
-    def _pack(row: BeamMapRow, label: str, az: float, el: float):
+    def _pack(row: BeamMapRow, label: str, ra: float, dec: float, az, el):
         shift_am, angle_deg = _shift_angle_arcmin(row.dra_arcsec, row.ddec_arcsec)
         return {
-            "az": float(az),
-            "el": float(el),
+            "ra": float(ra),
+            "dec": float(dec),
+            "az": float("nan") if az is None else float(az),
+            "el": float("nan") if el is None else float(el),
             "label": label,
             "shift_arcmin": shift_am,
             "angle_deg": angle_deg,
         }
 
     applied_pts: list[dict] = []
+    held_pts: list[dict] = []
     not_applied_pts: list[dict] = []
     stale_pts: list[dict] = []
     nom_pts: list[dict] = []
 
     for row in rows:
-        if row.display_az_deg is None or row.display_el_deg is None:
+        if row.display_ra_deg is None or row.display_dec_deg is None:
             continue
-        if row.status == STATUS_APPLIED:
-            applied_pts.append(
-                _pack(row, f"dr{row.beam}", row.display_az_deg, row.display_el_deg)
-            )
+        mark = _pack(
+            row,
+            f"dr{row.beam}" if row.status != STATUS_STALE else f"dr{row.beam}?",
+            row.display_ra_deg,
+            row.display_dec_deg,
+            row.display_az_deg,
+            row.display_el_deg,
+        )
+        if row.status in (STATUS_APPLIED, STATUS_HELD):
+            (applied_pts if row.status == STATUS_APPLIED else held_pts).append(mark)
             if (
                 show_nominal_when_commanded
                 and row.uses_commanded
-                and row.nominal_az_deg is not None
-                and row.nominal_el_deg is not None
+                and row.nominal_ra_deg is not None
+                and row.nominal_dec_deg is not None
                 and (
-                    abs(row.nominal_az_deg - row.display_az_deg) > 1e-4
-                    or abs(row.nominal_el_deg - row.display_el_deg) > 1e-4
+                    abs(row.nominal_ra_deg - row.display_ra_deg) > 1e-4
+                    or abs(row.nominal_dec_deg - row.display_dec_deg) > 1e-4
                 )
             ):
                 # Nominal mark: same hover fields; shift still from display sample.
@@ -472,41 +547,44 @@ def build_beam_overlay(
                     _pack(
                         row,
                         f"dr{row.beam} nom",
+                        row.nominal_ra_deg,
+                        row.nominal_dec_deg,
                         row.nominal_az_deg,
                         row.nominal_el_deg,
                     )
                 )
         elif row.status == STATUS_NOT_APPLIED:
-            not_applied_pts.append(
-                _pack(row, f"dr{row.beam}", row.display_az_deg, row.display_el_deg)
-            )
+            not_applied_pts.append(mark)
         elif row.status == STATUS_STALE:
-            stale_pts.append(
-                _pack(row, f"dr{row.beam}?", row.display_az_deg, row.display_el_deg)
-            )
+            stale_pts.append(mark)
 
     layers = []
 
     def _points(pts: list[dict], *, color, size, marker="circle", with_labels=True):
         if not pts:
             return None
+        ra = np.asarray([p["ra"] for p in pts], dtype=np.float64)
+        dec = np.asarray([p["dec"] for p in pts], dtype=np.float64)
         az = np.asarray([p["az"] for p in pts], dtype=np.float64)
         el = np.asarray([p["el"] for p in pts], dtype=np.float64)
         labels = [p["label"] for p in pts]
         shift_am = np.asarray([p["shift_arcmin"] for p in pts], dtype=np.float64)
         angle_deg = np.asarray([p["angle_deg"] for p in pts], dtype=np.float64)
-        ra, dec = azel_to_radec(az, el, obstime_unix=float(obstime_unix))
         x, y = radec_to_mollweide(ra, dec, central_ra_deg=float(central_ra_deg))
         data = {
             "moll_x": x,
             "moll_y": y,
             "label": labels,
+            "ra_deg": ra,
+            "dec_deg": dec,
             "az_deg": az,
             "el_deg": el,
             "shift_arcmin": shift_am,
             "angle_deg": angle_deg,
         }
-        vdims = ["label", "az_deg", "el_deg", "shift_arcmin", "angle_deg"]
+        vdims = [
+            "label", "ra_deg", "dec_deg", "az_deg", "el_deg", "shift_arcmin", "angle_deg",
+        ]
         scatter = hv.Points(
             data,
             kdims=["moll_x", "moll_y"],
@@ -538,6 +616,9 @@ def build_beam_overlay(
     applied = _points(applied_pts, color="#00a3a3", size=12)
     if applied is not None:
         layers.append(applied)
+    held = _points(held_pts, color="#d4a017", size=12)
+    if held is not None:
+        layers.append(held)
     not_applied = _points(not_applied_pts, color="#7fbfbf", size=11)
     if not_applied is not None:
         layers.append(not_applied)

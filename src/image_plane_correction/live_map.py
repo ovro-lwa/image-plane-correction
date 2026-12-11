@@ -5,14 +5,21 @@ JSON matches ``mnc.xengine_beamformer_control.publish_commanded_pointing``::
 
     {"timestamp": <unix>, "unit": "deg",
      "value": {
-         "nominal": {"az_deg": ..., "el_deg": ...},
+         "epoch_unix": <unix>,
+         "nominal": {"az_deg": ..., "el_deg": ..., "ra_deg": ..., "dec_deg": ...},
          "commanded_by_frequency_mhz": {
-             "<mhz>": {"az_deg": ..., "el_deg": ...}, ...
-         }
+             "<mhz>": {"az_deg": ..., "el_deg": ..., "ra_deg": ..., "dec_deg": ...}, ...
+         },
+         "tiptilt": {"status": ..., "by_frequency_mhz": {"<mhz>": {"status": ...}}}
      }}
 
 ``commanded_by_frequency_mhz`` is optional. Display pointing for app frequency
 ``F`` prefers ``commanded_by_frequency_mhz[str(F)]``, else ``nominal``.
+
+``epoch_unix``, ``ra_deg``/``dec_deg``, and ``tiptilt`` are optional and newer
+publishers write them. ``epoch_unix`` is the time the az/el were computed for;
+``timestamp`` (publish time) is the fallback. Malformed optional fields are
+ignored rather than rejecting the whole record.
 """
 
 from __future__ import annotations
@@ -49,10 +56,30 @@ class BeamPointingRecord:
         default_factory=dict
     )
     unit: str = "deg"
+    epoch_unix: Optional[float] = None
+    nominal_radec: Optional[Tuple[float, float]] = None
+    commanded_radec_by_frequency_mhz: Dict[int, Tuple[float, float]] = field(
+        default_factory=dict
+    )
+    tiptilt_status: Optional[str] = None
+    tiptilt_status_by_frequency_mhz: Dict[int, str] = field(default_factory=dict)
 
     @property
     def nominal(self) -> Tuple[float, float]:
         return (self.nominal_az_deg, self.nominal_el_deg)
+
+    @property
+    def pointing_epoch_unix(self) -> float:
+        """Time the az/el were computed for (``epoch_unix``, else ``timestamp``)."""
+        if self.epoch_unix is not None:
+            return float(self.epoch_unix)
+        return float(self.timestamp)
+
+    def tiptilt_status_for(self, frequency_mhz: int) -> Optional[str]:
+        """Published tip-tilt status for ``frequency_mhz``, else overall, else None."""
+        if self.tiptilt_status_by_frequency_mhz:
+            return self.tiptilt_status_by_frequency_mhz.get(frequency_mhz)
+        return self.tiptilt_status
 
 
 @dataclass
@@ -210,6 +237,7 @@ def parse_beam_pointing_payload(
     nom_az, nom_el = _az_el_pair(value["nominal"], "nominal")
 
     commanded: Dict[int, Tuple[float, float]] = {}
+    commanded_radec: Dict[int, Tuple[float, float]] = {}
     raw_cmd = value.get("commanded_by_frequency_mhz")
     if raw_cmd is not None:
         if not isinstance(raw_cmd, Mapping):
@@ -226,6 +254,12 @@ def parse_beam_pointing_payload(
                     f"commanded_by_frequency_mhz key must be integer MHz, got {key!r}"
                 )
             commanded[freq] = _az_el_pair(direction, f"commanded[{freq}]")
+            radec = _optional_radec(direction)
+            if radec is not None:
+                commanded_radec[freq] = radec
+
+    epoch_unix = _optional_finite(value.get("epoch_unix"))
+    tiptilt_status, tiptilt_by_freq = _optional_tiptilt(value.get("tiptilt"))
 
     return BeamPointingRecord(
         beam=beam,
@@ -234,7 +268,51 @@ def parse_beam_pointing_payload(
         nominal_el_deg=nom_el,
         commanded_by_frequency_mhz=commanded,
         unit="deg",
+        epoch_unix=epoch_unix,
+        nominal_radec=_optional_radec(value["nominal"]),
+        commanded_radec_by_frequency_mhz=commanded_radec,
+        tiptilt_status=tiptilt_status,
+        tiptilt_status_by_frequency_mhz=tiptilt_by_freq,
     )
+
+
+def _optional_finite(raw: Any) -> Optional[float]:
+    try:
+        out = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return out if np.isfinite(out) else None
+
+
+def _optional_radec(obj: Any) -> Optional[Tuple[float, float]]:
+    """``(ra_deg, dec_deg)`` from a direction mapping, or None if absent/invalid."""
+    if not isinstance(obj, Mapping):
+        return None
+    ra = _optional_finite(obj.get("ra_deg"))
+    dec = _optional_finite(obj.get("dec_deg"))
+    if ra is None or dec is None or not (-90.0 <= dec <= 90.0):
+        return None
+    return ra % 360.0, dec
+
+
+def _optional_tiptilt(obj: Any) -> Tuple[Optional[str], Dict[int, str]]:
+    """``(overall_status, {freq: status})`` from ``value["tiptilt"]``."""
+    if not isinstance(obj, Mapping):
+        return None, {}
+    overall = obj.get("status")
+    overall = overall if isinstance(overall, str) else None
+    by_freq: Dict[int, str] = {}
+    raw = obj.get("by_frequency_mhz")
+    if isinstance(raw, Mapping):
+        for key, entry in raw.items():
+            try:
+                freq = int(key)
+            except (TypeError, ValueError):
+                continue
+            status = entry.get("status") if isinstance(entry, Mapping) else None
+            if isinstance(status, str):
+                by_freq[freq] = status
+    return overall, by_freq
 
 
 def display_az_el(
@@ -252,6 +330,24 @@ def display_az_el(
     if commanded is not None:
         return commanded
     return record.nominal
+
+
+def display_radec(
+    record: BeamPointingRecord, frequency_mhz: int
+) -> Optional[Tuple[float, float]]:
+    """
+    Published RA/Dec (deg) for map marks at ``frequency_mhz``, or None.
+
+    Mirrors :func:`display_az_el`: the commanded RA/Dec for that subband when
+    the commanded az/el is used, else the nominal RA/Dec. Returns None when
+    the publisher did not include RA/Dec; callers then convert az/el at
+    :attr:`BeamPointingRecord.pointing_epoch_unix`.
+    """
+    if type(frequency_mhz) is not int or frequency_mhz <= 0:
+        raise ValueError("frequency_mhz must be a positive int")
+    if frequency_mhz in record.commanded_by_frequency_mhz:
+        return record.commanded_radec_by_frequency_mhz.get(frequency_mhz)
+    return record.nominal_radec
 
 
 def pointing_age_sec(record: BeamPointingRecord, now: Optional[float] = None) -> float:

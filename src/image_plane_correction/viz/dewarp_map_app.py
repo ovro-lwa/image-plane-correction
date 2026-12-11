@@ -515,6 +515,7 @@ def build_vector_element(
         ).opts(alpha=0.0)
 
     arrow_max = _arrow_max_display_length(_ARROW_MAX_DISPLAY_DEG)
+    ra_s, dec_s = azel_to_radec(az, el, obstime_unix=obstime)
     x0, y0, u, v, mag_am = _display_uv_from_tip_tilt(
         az,
         el,
@@ -554,13 +555,17 @@ def build_vector_element(
             "moll_x": x0,
             "moll_y": y0,
             "label": np.asarray([""] * int(az.size), dtype=object),
+            "ra_deg": ra_s,
+            "dec_deg": dec_s,
             "az_deg": az,
             "el_deg": el,
             "shift_arcmin": mag_am,
             "angle_deg": angle_deg,
         },
         kdims=["moll_x", "moll_y"],
-        vdims=["label", "az_deg", "el_deg", "shift_arcmin", "angle_deg"],
+        vdims=[
+            "label", "ra_deg", "dec_deg", "az_deg", "el_deg", "shift_arcmin", "angle_deg",
+        ],
     ).opts(
         size=6,
         alpha=0.0,
@@ -585,7 +590,6 @@ def build_vectorfield(
     """
     import holoviews as hv
 
-    obstime = float(tip.obstime_unix)
     if central_ra_deg is None:
         central_ra_deg = 0.0
     outline = mollweide_outline()
@@ -597,7 +601,6 @@ def build_vectorfield(
     if beam_rows is not None:
         overlay = overlay * build_beam_overlay(
             beam_rows,
-            obstime_unix=obstime,
             central_ra_deg=float(central_ra_deg),
             show_nominal_when_commanded=show_nominal_marks,
         )
@@ -645,7 +648,11 @@ def _format_age_sec(age_sec: Optional[float]) -> str:
 
 
 def _beam_table_html(rows: List[BeamMapRow]) -> str:
-    """HTML tip-tilt correction table; stale warp rows are greyed."""
+    """HTML tip-tilt correction table; stale warp rows are greyed.
+
+    RA/Dec are the beam's own sky position (published, or converted at the
+    pointing epoch), not a conversion at the warp map epoch.
+    """
     if not rows:
         return "<em>No active beams</em>"
 
@@ -654,6 +661,8 @@ def _beam_table_html(rows: List[BeamMapRow]) -> str:
         "<thead><tr>"
         "<th style='text-align:left;padding:2px 8px'>beam</th>"
         "<th style='text-align:left;padding:2px 8px'>status</th>"
+        "<th style='text-align:right;padding:2px 8px'>RA</th>"
+        "<th style='text-align:right;padding:2px 8px'>Dec</th>"
         "<th style='text-align:right;padding:2px 8px'>az</th>"
         "<th style='text-align:right;padding:2px 8px'>el</th>"
         "<th style='text-align:right;padding:2px 8px'>nom az</th>"
@@ -672,12 +681,16 @@ def _beam_table_html(rows: List[BeamMapRow]) -> str:
             row_style = "background:#eeeeee;color:#777777"
         elif row.status == "not applied":
             row_style = "background:#f5f5f5;color:#666"
+        elif row.status == "held":
+            row_style = "background:#fdf3d8"
         else:
             row_style = ""
         lines.append(
             f"<tr style='{row_style}'>"
             f"<td style='padding:2px 8px'>dr{row.beam}</td>"
             f"<td style='padding:2px 8px'>{row.status}</td>"
+            f"<td style='text-align:right;padding:2px 8px'>{_fmt_opt(row.display_ra_deg)}</td>"
+            f"<td style='text-align:right;padding:2px 8px'>{_fmt_opt(row.display_dec_deg)}</td>"
             f"<td style='text-align:right;padding:2px 8px'>{_fmt_opt(row.display_az_deg)}</td>"
             f"<td style='text-align:right;padding:2px 8px'>{_fmt_opt(row.display_el_deg)}</td>"
             f"<td style='text-align:right;padding:2px 8px'>{_fmt_opt(row.nominal_az_deg)}</td>"
@@ -986,6 +999,7 @@ class DewarpMapApp(param.Parameterized):
             path = self._loaded_path
             name = path.name if path is not None else "?"
             n_applied = sum(1 for r in self._beam_rows if r.status == "applied")
+            n_held = sum(1 for r in self._beam_rows if r.status == "held")
             n_stale = sum(1 for r in self._beam_rows if r.status == "stale")
             n_not = sum(1 for r in self._beam_rows if r.status == "not applied")
             mode = "demo" if self._demo_pointings is not None else "etcd"
@@ -993,7 +1007,7 @@ class DewarpMapApp(param.Parameterized):
             self.status = (
                 f"Watching {name}  subband={self.frequency_mhz} MHz  "
                 f"available={n_bands}/{MAX_WARP_SUBBANDS}  corrections[{mode}]="
-                f"{n_applied} applied/{n_not} not applied/{n_stale} stale  "
+                f"{n_applied} applied/{n_held} held/{n_not} not applied/{n_stale} stale  "
                 f"obstime={_format_unix(self._loaded_obstime or float('nan'))}  "
                 f"poll@{_format_unix(time.time())}"
             )
@@ -1102,7 +1116,9 @@ class DewarpMapApp(param.Parameterized):
         return (
             f"### Beamformer tiptilt corrections\n\n"
             f"Subband **{self.frequency_mhz} MHz**. "
-            f"Status is **applied** / **not applied** / **stale**; "
+            f"Status is **applied** / **held** (last good correction kept after "
+            f"the map became unusable) / **not applied** / **stale**; "
+            f"**RA/Dec** is the beam's own sky position; "
             f"**age** is the warp correction age.\n\n"
             f"{html}"
         )

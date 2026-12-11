@@ -17,8 +17,12 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from image_plane_correction.live_map import load_tiptilt_npz  # noqa: E402
+from image_plane_correction.live_map import (  # noqa: E402
+    load_tiptilt_npz,
+    parse_beam_pointing_payload,
+)
 from image_plane_correction.viz.beam_overlay import (  # noqa: E402
+    beam_row_from_record,
     build_beam_overlay,
     collect_beam_rows,
     load_demo_pointings,
@@ -150,6 +154,104 @@ class TestBeamOverlay(unittest.TestCase):
         self.assertEqual([r.beam for r in rows], [1, 3])
         self.assertTrue(all(r.status == "not applied" for r in rows))
 
+    def test_radec_uses_pointing_epoch_not_map_epoch(self):
+        from image_plane_correction.viz.dewarp_map_app import azel_to_radec
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "warp_55MHz.npz"
+            _write_fixture_npz(path)  # map epoch 1.7e9
+            tip = load_tiptilt_npz(path)
+        pointing_epoch = 1_700_003_600.0  # one hour after the map
+        record = parse_beam_pointing_payload(
+            {
+                "timestamp": pointing_epoch - 15.0,
+                "value": {
+                    "epoch_unix": pointing_epoch,
+                    "nominal": {"az_deg": 120.0, "el_deg": 45.0},
+                },
+            },
+            beam=4,
+        )
+        row = beam_row_from_record(
+            record, frequency_mhz=55, tip=tip, max_age_sec=float("inf"),
+            now=pointing_epoch,
+        )
+        ra_ok, dec_ok = azel_to_radec(120.0, 45.0, obstime_unix=pointing_epoch)
+        ra_map, _dec_map = azel_to_radec(120.0, 45.0, obstime_unix=tip.obstime_unix)
+        self.assertAlmostEqual(row.display_ra_deg, float(ra_ok), places=6)
+        self.assertAlmostEqual(row.display_dec_deg, float(dec_ok), places=6)
+        # The old map-epoch conversion would be ~15 deg off after an hour.
+        self.assertGreater(abs(float(ra_map) - row.display_ra_deg), 10.0)
+        self.assertEqual((row.nominal_ra_deg, row.nominal_dec_deg),
+                         (row.display_ra_deg, row.display_dec_deg))
+
+    def test_published_radec_and_status_win(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "warp_55MHz.npz"
+            _write_fixture_npz(path)
+            tip = load_tiptilt_npz(path)
+
+        def record(status):
+            return parse_beam_pointing_payload(
+                {
+                    "timestamp": 1_700_000_000.0,
+                    "value": {
+                        "nominal": {"az_deg": 200.0, "el_deg": 55.0,
+                                    "ra_deg": 150.0, "dec_deg": 20.0},
+                        "commanded_by_frequency_mhz": {
+                            "55": {"az_deg": 201.5, "el_deg": 54.2,
+                                   "ra_deg": 150.2, "dec_deg": 20.1},
+                        },
+                        "tiptilt": {"status": status,
+                                    "by_frequency_mhz": {"55": {"status": status}}},
+                    },
+                },
+                beam=3,
+            )
+
+        rows = {
+            status: beam_row_from_record(
+                record(status), frequency_mhz=55, tip=tip, max_age_sec=120.0,
+                now=1_700_000_010.0,
+            )
+            for status in ("applied", "held", "uncorrected")
+        }
+        self.assertEqual(rows["applied"].status, "applied")
+        self.assertEqual(rows["held"].status, "held")
+        # Commanded (zero-shift) pointing is not reported as applied.
+        self.assertEqual(rows["uncorrected"].status, "not applied")
+        self.assertEqual((rows["applied"].display_ra_deg, rows["applied"].display_dec_deg),
+                         (150.2, 20.1))
+        self.assertEqual((rows["applied"].nominal_ra_deg, rows["applied"].nominal_dec_deg),
+                         (150.0, 20.0))
+
+    def test_shift_sampled_at_target_moved_to_map_epoch(self):
+        from image_plane_correction.viz.dewarp_map_app import radec_to_azel, zenith_ra_deg
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "warp_55MHz.npz"
+            _write_fixture_npz(path)
+            tip = load_tiptilt_npz(path)
+        # Target 20 deg west of the map-epoch meridian, so it is up at the map epoch.
+        ra0 = (zenith_ra_deg(tip.obstime_unix) - 20.0) % 360.0
+        rec = parse_beam_pointing_payload(
+            {
+                "timestamp": 1_700_001_800.0,
+                "value": {"nominal": {"az_deg": 1.0, "el_deg": 1.0,
+                                      "ra_deg": ra0, "dec_deg": 30.0}},
+            },
+            beam=1,
+        )
+        row = beam_row_from_record(rec, frequency_mhz=55, tip=tip,
+                                   max_age_sec=float("inf"), now=1_700_001_800.0)
+        az, el = radec_to_azel(ra0, 30.0, obstime_unix=tip.obstime_unix)
+        dra, ddec, outside = tip.sample(float(az), float(el))
+        self.assertFalse(outside)
+        # Sampling at the published az/el (1, 1) would give a different shift.
+        self.assertNotAlmostEqual(tip.sample(1.0, 1.0)[0], dra, places=3)
+        self.assertAlmostEqual(row.dra_arcsec, dra, places=6)
+        self.assertAlmostEqual(row.ddec_arcsec, ddec, places=6)
+
     def test_build_overlay_and_app_demo(self):
         pytest.importorskip("holoviews")
         pytest.importorskip("panel")
@@ -195,6 +297,8 @@ class TestBeamOverlay(unittest.TestCase):
             self.assertIsNotNone(app._plot_obj)
             self.assertIn("dr1", app.beam_table_html)
             self.assertIn("dr3", app.beam_table_html)
+            self.assertIn(">RA</th>", app.beam_table_html)
+            self.assertIn(">Dec</th>", app.beam_table_html)
             layout = app.panel()
             self.assertIsNotNone(layout)
 

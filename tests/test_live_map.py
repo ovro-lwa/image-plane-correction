@@ -19,6 +19,7 @@ if str(SRC_DIR) not in sys.path:
 from image_plane_correction.live_map import (  # noqa: E402
     beam_number_from_recorder_id,
     display_az_el,
+    display_radec,
     is_pointing_stale,
     list_active_beam_numbers,
     list_beam_numbers_from_pointing_keys,
@@ -131,6 +132,53 @@ class TestBeamPointingParse(unittest.TestCase):
         # No matching commanded entry → nominal
         self.assertEqual(display_az_el(record, 70), (100.0, 40.0))
         self.assertEqual(set(record.commanded_by_frequency_mhz), {55, 82})
+
+    def test_optional_epoch_radec_and_tiptilt(self):
+        payload = {
+            "timestamp": 1_700_000_100.0,
+            "unit": "deg",
+            "value": {
+                "epoch_unix": 1_700_000_115.0,
+                "nominal": {"az_deg": 100.0, "el_deg": 40.0,
+                            "ra_deg": 180.0, "dec_deg": 30.0},
+                "commanded_by_frequency_mhz": {
+                    "55": {"az_deg": 101.5, "el_deg": 39.2,
+                           "ra_deg": 180.5, "dec_deg": 30.1},
+                    "82": {"az_deg": 102.0, "el_deg": 38.0},
+                },
+                "tiptilt": {
+                    "status": "held",
+                    "by_frequency_mhz": {"55": {"status": "applied"},
+                                         "82": {"status": "held"}},
+                },
+            },
+        }
+        record = parse_beam_pointing_payload(payload, beam=2)
+        self.assertEqual(record.pointing_epoch_unix, 1_700_000_115.0)
+        self.assertEqual(record.nominal_radec, (180.0, 30.0))
+        self.assertEqual(display_radec(record, 55), (180.5, 30.1))
+        # Commanded az/el without RA/Dec → no published RA/Dec for that subband.
+        self.assertIsNone(display_radec(record, 82))
+        # No commanded entry → nominal RA/Dec.
+        self.assertEqual(display_radec(record, 70), (180.0, 30.0))
+        self.assertEqual(record.tiptilt_status_for(55), "applied")
+        self.assertEqual(record.tiptilt_status_for(82), "held")
+        self.assertIsNone(record.tiptilt_status_for(70))
+
+    def test_optional_fields_absent_or_malformed(self):
+        payload = {
+            "timestamp": 1_700_000_100.0,
+            "value": {
+                "epoch_unix": "soon",
+                "nominal": {"az_deg": 100.0, "el_deg": 40.0, "ra_deg": 1.0, "dec_deg": 95.0},
+                "tiptilt": {"status": "disabled"},
+            },
+        }
+        record = parse_beam_pointing_payload(payload, beam=2)
+        self.assertIsNone(record.epoch_unix)
+        self.assertEqual(record.pointing_epoch_unix, 1_700_000_100.0)
+        self.assertIsNone(record.nominal_radec)
+        self.assertEqual(record.tiptilt_status_for(55), "disabled")
 
     def test_malformed_payloads(self):
         with self.assertRaises(ValueError):
