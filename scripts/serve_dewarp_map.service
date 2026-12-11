@@ -28,6 +28,9 @@
 
 [Unit]
 Description=Live dewarp / beamformer tip-tilt correction (Panel)
+# Only run on the host with the GPU watcher; the unit is enabled in the shared
+# home directory, so without this every host that starts a user session runs it.
+ConditionHost=lwacalim04
 After=default.target
 
 [Service]

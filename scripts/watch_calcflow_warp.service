@@ -16,6 +16,9 @@
 
 [Unit]
 Description=Watch *.fits.fz and write tip-tilt warp NPZ
+# Only run on the host with the GPU watcher; the unit is enabled in the shared
+# home directory, so without this every host that starts a user session runs it.
+ConditionHost=lwacalim04
 After=default.target
 
 [Service]
