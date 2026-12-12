@@ -52,9 +52,9 @@ class ReferenceSkyCache:
     """
     In-process cache of the last synthetic reference-sky HDU.
 
-    Cache key: celestial WCS fingerprint, ``target_size``, and observation time
-    (``DATE-OBS`` / ``MJD-OBS``). Hit → pass ``reference_sky`` into ``calcflow``
-    and skip ``theoretical_sky_beam_function``.
+    Cache key: WCS ``CRVAL`` (pointing center) and ``target_size``. Frames that
+    share the same pointing block reuse the cached reference sky, so
+    ``theoretical_sky_beam_function`` is skipped on cache hits.
     """
 
     _key: Optional[Tuple[Hashable, ...]] = field(default=None, init=False, repr=False)
@@ -68,10 +68,11 @@ class ReferenceSkyCache:
         header: fits.Header,
         target_size: Optional[int],
     ) -> Tuple[Hashable, ...]:
+        w = WCS(header).celestial
+        crval = tuple(float(x) for x in np.atleast_1d(w.wcs.crval)[:2])
         return (
-            celestial_wcs_fingerprint(header),
+            crval,
             None if target_size is None else int(target_size),
-            obs_time_from_header(header),
         )
 
     def get(self, key: Tuple[Hashable, ...]) -> Optional[fits.PrimaryHDU]:

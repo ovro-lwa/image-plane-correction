@@ -104,14 +104,23 @@ class TestReferenceSkyCache(unittest.TestCase):
         self.assertEqual(cache.hits, 1)
         self.assertEqual(cache.misses, 1)
 
-    def test_key_changes_with_obstime(self) -> None:
+    def test_key_ignores_obstime_same_pointing(self) -> None:
+        """Frames in the same pointing/CRVAL block share a reference sky."""
         n = 16
         h1 = _image_header(n, date_obs="2026-11-13T05:52:45.000")
-        h2 = _image_header(n, date_obs="2026-11-13T05:53:45.000")
+        h2 = _image_header(n, date_obs="2026-11-13T06:42:45.000")
+        k1 = ReferenceSkyCache.make_key(header=h1, target_size=512)
+        k2 = ReferenceSkyCache.make_key(header=h2, target_size=512)
+        self.assertEqual(k1, k2)
+
+    def test_key_changes_with_crval(self) -> None:
+        n = 16
+        h1 = _image_header(n)
+        h2 = _image_header(n)
+        h2["CRVAL1"] = h1["CRVAL1"] + 15.0
         k1 = ReferenceSkyCache.make_key(header=h1, target_size=512)
         k2 = ReferenceSkyCache.make_key(header=h2, target_size=512)
         self.assertNotEqual(k1, k2)
-        self.assertNotEqual(obs_time_from_header(h1), obs_time_from_header(h2))
 
     def test_key_changes_with_target_size(self) -> None:
         h = _image_header(16)
